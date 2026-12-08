@@ -35,10 +35,20 @@ curl http://localhost:18397/health
 ## 规则口径
 
 - 查询按网格曼哈顿距离排序，距离相同按接收评分降序及编号升序。时段在 UTC+8 下按“含开启、不含关闭”判定。规则版本按查询事件时间筛选，距离超限、凭证关闭、物料不接收的点均不输出。
-- 主链路缓存 45 秒。缓存键含精确事件时刻、查询参数和版本表世代计数。查询事务以一致快照选择版本。Redis 连接、读取或写入失败时进入同一复核清单，日志区分 `cache_failure` 和人工 `policy_override`。
+- **现场拒收线索参与排序，但不是封停。** 反馈只追加、可更正。对同一投放点、同一曝光修订版本，按查询事件时刻向前 7 天的窗口汇总不同咨询单：每单取更正链上最新一条结论；当仍有不少于 3 单的最新结论为 `declined`（即“近一周三张不同咨询单报同一点现场不收”）时，该点带 `active_decline` 线索，排序整体置于无线索点之后，不再凭旧接收分占据正常推荐前列。不足 3 单或最新结论已为 `accepted` 时只保留 `decline_clue` 标注，不改变顺序。线索是软信号：点仍在候选与分组结果中，任何时候都不做永久拉黑。
+- **线索失效与重新比较。** 后续明确收下（对原反馈提交 `accepted` 更正，或新咨询单留下 `accepted` 结论）后，下一查按距离/评分重新比较；管理员为该点发布查询事件时刻已生效的新接收规则版本后，旧拒收绑定的是旧 `revision_id`，不再作用于新版本，下一查同样重新比较。信号按查询 `event_at` 做 as-of 判定；晚到的反馈记录只影响其提交之后的查询排序，已经返回并落库的曝光榜（`drop_exposures` 与 `GET /searches/{id}`）以及样本特征/标签仍沿用当时的现场依据。
+- **结果分组，不混榜。** `POST /searches` 仍返回 `search` 与本次实际上榜并持久化的 `exposures`（信号感知排序后按 `max_results` 截断，每项新增 `signal`、`caution`、`distance_band`、`bucket`）。响应同时给出三组并列结果：`nearby`（附近正常推荐）、`unavailable` 与 `nearby_gaps`（附近暂缺：带活跃拒收线索的登记点，附线索计数与最近反馈时间）、`farther_alternatives`（半径内更远的正常备选）；`availability.status` 取 `available`、`nearby_gap`、`caution_only`、`no_candidate`。近距半径默认为 `min(maximum_distance, 5)` 个网格单位，也可用可选参数 `near_distance`（0–99）显式指定。`groups` 与 `nearby_recommendations`、`far_alternatives`、`gaps` 等为同义别名。
+- 主链路缓存 45 秒。缓存键含精确事件时刻、查询参数以及版本表与反馈表的世代计数（修订数、反馈行数、反馈最大 id）；追加修订、反馈或更正都会移动世代，因此晚到反馈不会让 45 秒内的同参查询复用旧榜，同一世代内的重复查询仍为 `cache_hit`。查询事务以一致快照选择版本。Redis 连接、读取或写入失败时进入同一复核清单，日志区分 `cache_failure` 和人工 `policy_override`。
 - 允许在同一投放点追加生效时间不同的修订。已经记录的曝光与原版主键绑定。标签必须匹配实际呈现点、原版和反馈发生时间；更正须引用最新反馈。
 - 训练窗口按搜索事件时间取左闭右开区间。标签事件不晚于截值，同一曝光选截值前最新一条。样本关联曝光版的物料、时刻和接待分，避免用后来补录的版本覆盖特征。窗口最大 31 天，标签基于 worker 计算时已录入的记录。
 - 样本 JSON 支持 `limit` 与 `offset` 分页。演示没有训练模型和个人身份数据。
+
+## 现场线索剧本（三张咨询单）
+
+1. 2026-12-02、12-04、12-07 各从网格 (10,10) 对 `RIVER`（河埠分类角，玻璃，旧接待分 81）发起一次 `POST /searches`（`material=glass`、`max_results=2`），三单当时均返回 `[RIVER, CANAL]`；随后分别用各单曝光中的 `revision_id` 提交 `outcome=declined` 反馈，`observed_at` 取当日 10:05。
+2. 2026-12-08 10:00 再次同网格查询：`exposures` 变为 `[CANAL, RING]`（`RIVER` 被线索层后置并截断出前两名），`unavailable` 中出现 `RIVER` 且 `signal.active=true`、`decline_orders=3`；`nearby=[CANAL]`、`farther_alternatives=[RING]`。
+3. 若把第三单反馈更正为 `accepted`（`supersedes` 引用其反馈 id，`observed_at` 晚于原反馈），或管理员发布 `RIVER` 的 12-08 08:30 生效新修订，则下一查 `RIVER` 按正常距离/评分回到榜首（新修订下 `signal=null`）；第 2 步已落库的榜单仍是 `[CANAL, RING]`，截点分别为 10:10/10:30 的两批样本仍分别得到 `declined`/`accepted` 标签且特征保持曝光时 81 分。
+4. 把查询事件放到 08:30（`RIVER` 开放但带线索、`CANAL` 09:00 才开放、`RING` 在 d=9）或把 `maximum_distance` 收到 1、或显式 `near_distance=2`，响应会把 `RIVER` 归入 `nearby_gaps`/`unavailable`（暂缺），把 `RING`/`CANAL` 归入 `farther_alternatives`（更远备选），两组不再混在一份正常推荐里。
 
 ## 技术与运维
 
@@ -46,6 +56,7 @@ curl http://localhost:18397/health
 | --- | --- |
 | Web、JWT 和错误处理 | Python 3.11.2、FastAPI，`backend/main.py` 与 `backend/core/` |
 | 策略、开放窗口和曝光 | `backend/domain/serving.py`、`route_cache.py`、`policies.py`，PostgreSQL 快照及 Redis |
+| 现场拒收线索与分组 | `backend/domain/signals.py` 汇总反馈更正链、7 天窗口、三单门槛与版本归属，`serving.py` 据此排序并输出暂缺/更远备选分组；索引见迁移 `013_field_signals.sql` |
 | 反馈和特征 | `backend/domain/feedback.py`、`samples.py`，业务 SQL 位于 `backend/migrations/` |
 | 网关 | Nginx 转发 API |
 
@@ -67,14 +78,19 @@ MIT 许可。详见 [LICENSE](LICENSE)。
 │   │   └── queue_worker.py  从 PostgreSQL 取任务，执行后记录结果并更新 Redis 心跳
 │   ├── domain/              回收站点版本、在线查询与降级、曝光反馈和训练样本
 │   │   ├── routes.py        业务 API 的路由入口
-│   │   ├── route_cache.py   管理 Redis 的站点查询缓存
-│   │   ├── serving.py       按版本与开放时段提供查询、降级和曝光记录
+│   │   ├── route_cache.py   管理 Redis 的站点查询缓存（键含版本/反馈世代）
+│   │   ├── serving.py       按版本与开放时段提供查询、线索排序、分组、降级和曝光记录
+│   │   ├── signals.py        汇总近期拒收线索、更正链、三单门槛与暂缺/更远分组口径
 │   │   ├── feedback.py      保存与曝光关联的反馈和更正
 │   │   ├── samples.py       根据曝光原特征与反馈截点生成训练样本
 │   │   ├── tasks.py         为 worker 注册本项目的异步任务
 │   │   └── seed.py          准备业务演示数据
-│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖回收网络、曝光历史和学习样本
-│   │   └── 001_core.sql     创建账号、审计事件和任务队列表
+│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖回收网络、曝光历史、学习样本与线索索引
+│   │   ├── 001_core.sql     创建账号、审计事件和任务队列表
+│   │   ├── 010_collection_network.sql
+│   │   ├── 011_exposure_history.sql
+│   │   ├── 012_learning_samples.sql
+│   │   └── 013_field_signals.sql   反馈按点/版本/时间检索的索引
 │   └── scripts/             演示环境初始化命令
 │       └── seed_demo.py     初始化演示账号并导入业务样例
 ├── gateway/                 Nginx 网关配置

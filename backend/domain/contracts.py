@@ -53,6 +53,7 @@ class SearchInput(RequestModel):
     grid_x: int = Field(ge=0, le=99)
     grid_y: int = Field(ge=0, le=99)
     maximum_distance: int = Field(default=20, ge=1, le=99)
+    near_distance: int | None = Field(default=None, ge=0, le=99)
     max_results: int = Field(default=4, ge=1, le=10)
 
 
